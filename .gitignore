@@ -94,6 +94,7 @@ data/raw/*
 # Generated documentation guides
 docs/Real_Time_Fraud_Detection_Bengali_Guide.docx
 docs/Real_Time_Fraud_Detection_Bengali_Guide.md
+docs/Interview_Questions_and_Answers_Bangla.md
 docs/Azure_ML_Deployment_Guide.md
 docs/Azure_VM_Deployment_Guide.md
 

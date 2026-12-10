@@ -268,9 +268,25 @@ class RedisFeatureStore:
                 )
                 c_60s, s_60s, c_10m, s_10m = 1, amount, 1, amount
 
-        # Derived moving average and ratio calculations
+        # Derived moving average and ratio calculations.
+        # Note: SLIDING_WINDOW_INGEST_SCRIPT / InMemorySortedSetStore.ingest()
+        # adds the current transaction before returning c_10m and s_10m.
+        # Compute amount_to_avg_ratio against prior transactions (excluding
+        # the current transaction) so a cold-start or sudden spike is not
+        # masked by including itself in the baseline.
         avg_amount_10m = round(s_10m / max(c_10m, 1), 2)
-        amount_to_avg_ratio = round(amount / max(avg_amount_10m, 1.0), 2)
+        prior_count = c_10m - 1
+        prior_sum = max(0.0, s_10m - amount)
+        if prior_count > 0 and prior_sum > 0.0:
+            baseline_avg = prior_sum / prior_count
+            amount_to_avg_ratio = round(amount / max(baseline_avg, 1.0), 2)
+        else:
+            # Cold-start baseline: compare against a conservative $50.00
+            # reference so a large first-ever transaction stands out.
+            cold_start_baseline = 50.0
+            amount_to_avg_ratio = (
+                round(amount / cold_start_baseline, 2) if amount > cold_start_baseline else 1.0
+            )
 
         return {
             "tx_count_1m": float(c_60s),
