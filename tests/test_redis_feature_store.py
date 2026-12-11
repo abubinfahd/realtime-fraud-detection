@@ -122,7 +122,7 @@ class TestRedisFeatureStore:
             assert vel["tx_count_10m"] == 1.0
             assert vel["tx_sum_10m"] == 75.50
             assert vel["avg_amount_10m"] == 75.50
-            assert vel["amount_to_avg_ratio"] == 1.00
+            assert vel["amount_to_avg_ratio"] == 1.51  # 75.50 / 50.0 (cold-start baseline)
 
     @pytest.mark.asyncio
     async def test_user_isolation(self) -> None:
@@ -194,7 +194,7 @@ class TestRedisFeatureStore:
             assert vel["tx_count_10m"] == 3.0
             assert vel["tx_sum_10m"] == 60.00
             assert vel["avg_amount_10m"] == 20.00  # 60 / 3
-            assert vel["amount_to_avg_ratio"] == 1.50  # 30 / 20
+            assert vel["amount_to_avg_ratio"] == 2.00  # 30 / 15.0 (prior avg: (10 + 20) / 2)
 
     @pytest.mark.asyncio
     async def test_get_key_ttl_and_reset(self) -> None:
