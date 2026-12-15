@@ -296,3 +296,191 @@ async def test_fraud_consumer_with_persistence_integration() -> None:
     summary = await repo.get_status_summary()
     assert summary["total"] == 15
     assert summary["total_volume"] > 0
+
+
+class _FakeKafkaMessage:
+    """Minimal Kafka message stub for testing offset commits."""
+
+    def __init__(self, topic: str, partition: int, offset: int) -> None:
+        self._topic = topic
+        self._partition = partition
+        self._offset = offset
+
+    def topic(self) -> str:
+        return self._topic
+
+    def partition(self) -> int:
+        return self._partition
+
+    def offset(self) -> int:
+        return self._offset
+
+
+class _FakeKafkaConsumer:
+    """Minimal Kafka consumer stub recording commits, pauses, and resumes."""
+
+    def __init__(self, partitions: list[str] | None = None) -> None:
+        self._partitions = partitions or ["p0", "p1"]
+        self.committed: list[tuple[str, int, int]] = []
+        self.paused_calls: list[list[str]] = []
+        self.resumed_calls: list[list[str]] = []
+
+    def assignment(self) -> list[str]:
+        return list(self._partitions)
+
+    def pause(self, partitions: list[str]) -> None:
+        self.paused_calls.append(list(partitions))
+
+    def resume(self, partitions: list[str]) -> None:
+        self.resumed_calls.append(list(partitions))
+
+    def commit(self, msg: _FakeKafkaMessage | None = None, asynchronous: bool = True) -> None:
+        if msg is not None:
+            self.committed.append((msg.topic(), msg.partition(), msg.offset()))
+
+    def close(self) -> None:
+        pass
+
+
+@pytest.mark.asyncio
+async def test_persistence_buffer_flush_ack_and_no_ack_on_failure(
+    repo: TransactionRepository,
+) -> None:
+    """on_flush_complete fires only after DB write succeeds, never on failure."""
+    acked_batches: list[list[str]] = []
+    buffer = PersistenceBuffer(
+        repository=repo,
+        batch_size=10,
+        flush_interval_seconds=10.0,
+        on_flush_complete=lambda metas: acked_batches.append(list(metas)),
+    )
+
+    await buffer.add(
+        {
+            "transaction_id": "tx_ack_1",
+            "user_id": str(uuid4()),
+            "account_id": str(uuid4()),
+            "amount": 50.0,
+            "status": "APPROVED",
+        },
+        metadata="meta_1",
+    )
+    assert acked_batches == []
+
+    await buffer.flush()
+    assert acked_batches == [["meta_1"]]
+
+    # Simulate DB write failure: callback must NOT fire
+    async def _failing_save(_items: list[dict]) -> int:
+        raise RuntimeError("DB connection lost")
+
+    repo.save_transactions_batch = _failing_save  # type: ignore[method-assign]
+    await buffer.add(
+        {
+            "transaction_id": "tx_ack_fail",
+            "user_id": str(uuid4()),
+            "account_id": str(uuid4()),
+            "amount": 75.0,
+            "status": "APPROVED",
+        },
+        metadata="meta_fail",
+    )
+    with pytest.raises(RuntimeError, match="DB connection lost"):
+        await buffer.flush()
+
+    assert acked_batches == [["meta_1"]]
+
+
+@pytest.mark.asyncio
+async def test_persistence_buffer_backpressure_blocks_instead_of_dropping(
+    repo: TransactionRepository,
+) -> None:
+    """block=True drains instead of dropping when queue is full; block=False drops."""
+    buffer = PersistenceBuffer(
+        repository=repo,
+        batch_size=2,
+        flush_interval_seconds=10.0,
+        max_queue_size=2,
+    )
+
+    def _make_tx(idx: int) -> dict:
+        return {
+            "transaction_id": f"tx_bp_{idx}",
+            "user_id": str(uuid4()),
+            "account_id": str(uuid4()),
+            "amount": 10.0 + idx,
+            "status": "APPROVED",
+        }
+
+    assert await buffer.add(_make_tx(1), block=False) is True
+    assert await buffer.add(_make_tx(2), block=False) is True
+    # Non-blocking drops when saturated
+    assert await buffer.add(_make_tx(3), block=False) is False
+    assert buffer.dropped_count == 1
+
+    # Blocking mode applies backpressure and persists without dropping
+    assert await buffer.add(_make_tx(4), block=True) is True
+    assert buffer.backpressure_events == 1
+    await buffer.flush()
+    assert await repo.count_transactions() == 3
+
+
+@pytest.mark.asyncio
+async def test_consumer_commits_offsets_only_after_flush_and_applies_backpressure(
+    repo: TransactionRepository,
+) -> None:
+    """FraudConsumer commits highest offset per partition after DB flush and pauses/resumes."""
+    buffer = PersistenceBuffer(
+        repository=repo,
+        batch_size=10,
+        flush_interval_seconds=10.0,
+        max_queue_size=4,
+        high_watermark_ratio=0.75,  # high_watermark = 3
+        low_watermark_ratio=0.25,  # low_watermark = 1
+    )
+    consumer = FraudConsumer(
+        mock_mode=True,
+        persistence_buffer=buffer,
+        enable_persistence=True,
+    )
+    fake_kafka = _FakeKafkaConsumer(partitions=["p0", "p1"])
+    consumer._consumer = fake_kafka
+
+    # Enqueue 3 messages across 2 partitions without flushing yet
+    msgs = [
+        _FakeKafkaMessage("transactions", 0, 10),
+        _FakeKafkaMessage("transactions", 0, 11),
+        _FakeKafkaMessage("transactions", 1, 5),
+    ]
+    for idx, msg in enumerate(msgs):
+        await buffer.add(
+            {
+                "transaction_id": f"tx_k_{idx}",
+                "user_id": str(uuid4()),
+                "account_id": str(uuid4()),
+                "amount": 40.0,
+                "status": "APPROVED",
+            },
+            metadata=msg,
+            block=True,
+        )
+
+    # Before flush: NO Kafka offsets committed yet (crash-safe)
+    assert fake_kafka.committed == []
+
+    # Queue size (3) >= high_watermark (3) -> consumer pauses partitions
+    assert consumer._manage_backpressure() is True
+    assert len(fake_kafka.paused_calls) == 1
+    assert consumer.backpressure_pause_count == 1
+
+    # Flush persists to DB and commits highest offset per partition (p0->11, p1->5)
+    await buffer.flush()
+    assert sorted(fake_kafka.committed) == [
+        ("transactions", 0, 11),
+        ("transactions", 1, 5),
+    ]
+    assert consumer.committed_offsets_count == 2
+
+    # Queue drained (0 <= low_watermark 1) -> consumer resumes partitions
+    assert consumer._manage_backpressure() is False
+    assert len(fake_kafka.resumed_calls) == 1

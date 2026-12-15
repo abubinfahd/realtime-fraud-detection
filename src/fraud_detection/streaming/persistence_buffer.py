@@ -11,6 +11,7 @@ Features:
 
 import asyncio
 import time
+from collections.abc import Callable
 from typing import Any
 
 from fraud_detection.core.config import settings
@@ -29,11 +30,23 @@ class PersistenceBuffer:
         batch_size: int = settings.POSTGRES_BATCH_SIZE,
         flush_interval_seconds: float = settings.POSTGRES_FLUSH_INTERVAL_SECONDS,
         max_queue_size: int = 10000,
+        on_flush_complete: Callable[[list[Any]], Any] | None = None,
+        high_watermark_ratio: float = 0.8,
+        low_watermark_ratio: float = 0.5,
     ) -> None:
         self.repository = repository
         self.batch_size = max(1, batch_size)
         self.flush_interval = max(0.005, flush_interval_seconds)
-        self.queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=max_queue_size)
+        self.max_queue_size = max(1, max_queue_size)
+        self.queue: asyncio.Queue[tuple[dict[str, Any], Any]] = asyncio.Queue(
+            maxsize=self.max_queue_size
+        )
+        self.on_flush_complete = on_flush_complete
+        self.high_watermark = max(1, int(self.max_queue_size * high_watermark_ratio))
+        self.low_watermark = min(
+            self.high_watermark - 1,
+            max(0, int(self.max_queue_size * low_watermark_ratio)),
+        )
 
         self._running = False
         self._worker_task: asyncio.Task[None] | None = None
@@ -43,6 +56,18 @@ class PersistenceBuffer:
         self.total_enqueued = 0
         self.total_flushed = 0
         self.batches_count = 0
+        self.dropped_count = 0
+        self.backpressure_events = 0
+
+    @property
+    def is_backpressured(self) -> bool:
+        """Return True when queue occupancy has reached the high-watermark threshold."""
+        return self.queue.qsize() >= self.high_watermark
+
+    @property
+    def can_resume(self) -> bool:
+        """Return True when queue occupancy has drained to or below the low watermark."""
+        return self.queue.qsize() <= self.low_watermark
 
     async def start(self) -> None:
         """Launch background worker loop."""
@@ -55,20 +80,41 @@ class PersistenceBuffer:
             extra={"batch_size": self.batch_size, "flush_interval_s": self.flush_interval},
         )
 
-    async def add(self, decision: dict[str, Any]) -> bool:
+    async def add(
+        self,
+        decision: dict[str, Any],
+        metadata: Any = None,
+        block: bool = False,
+    ) -> bool:
         """
         Enqueue a scored decision record for micro-batched persistence.
 
-        Returns True if enqueued, False if buffer was saturated.
+        When ``block=True`` (recommended for Kafka consumers), a full queue
+        applies async backpressure instead of silently dropping audit records.
+        Returns True if enqueued, False if dropped in non-blocking mode.
         """
+        entry = (decision, metadata)
         try:
-            self.queue.put_nowait(decision)
+            self.queue.put_nowait(entry)
             self.total_enqueued += 1
             return True
         except asyncio.QueueFull:
+            if block:
+                self.backpressure_events += 1
+                logger.warning(
+                    "Persistence buffer saturated; applying backpressure until space frees.",
+                    extra={"queue_size": self.queue.qsize(), "max_queue_size": self.max_queue_size},
+                )
+                if not self._running:
+                    await self._drain_and_flush()
+                await self.queue.put(entry)
+                self.total_enqueued += 1
+                return True
+
+            self.dropped_count += 1
             logger.warning(
                 "Persistence buffer queue full! Dropping decision record to prevent memory leak.",
-                extra={"queue_size": self.queue.qsize()},
+                extra={"queue_size": self.queue.qsize(), "dropped_count": self.dropped_count},
             )
             return False
 
@@ -88,9 +134,12 @@ class PersistenceBuffer:
         """Collect accumulated items up to batch_size and flush to repository."""
         async with self._flush_lock:
             items: list[dict[str, Any]] = []
+            metadata_batch: list[Any] = []
             while not self.queue.empty() and len(items) < self.batch_size:
                 try:
-                    items.append(self.queue.get_nowait())
+                    decision, meta = self.queue.get_nowait()
+                    items.append(decision)
+                    metadata_batch.append(meta)
                 except asyncio.QueueEmpty:
                     break
 
@@ -98,7 +147,12 @@ class PersistenceBuffer:
                 return 0
 
             t0 = time.perf_counter()
-            persisted = await self.repository.save_transactions_batch(items)
+            try:
+                persisted = await self.repository.save_transactions_batch(items)
+            except Exception:
+                for _ in range(len(items)):
+                    self.queue.task_done()
+                raise
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
 
             self.total_flushed += persisted
@@ -106,6 +160,17 @@ class PersistenceBuffer:
 
             for _ in range(len(items)):
                 self.queue.task_done()
+
+            if self.on_flush_complete is not None:
+                try:
+                    res = self.on_flush_complete(metadata_batch)
+                    if asyncio.iscoroutine(res):
+                        await res
+                except Exception as exc:
+                    logger.error(
+                        "Error in on_flush_complete callback",
+                        extra={"error": str(exc)},
+                    )
 
             logger.debug(
                 "Flushed micro-batch to PostgreSQL",

@@ -78,12 +78,17 @@ class FraudConsumer:
         if enable_persistence:
             if persistence_buffer is not None:
                 self.persistence_buffer = persistence_buffer
+                if self.persistence_buffer.on_flush_complete is None:
+                    self.persistence_buffer.on_flush_complete = self._on_persistence_flush
                 self.transaction_repo = persistence_buffer.repository
                 self.postgres_pool = persistence_buffer.repository.pool
             else:
                 self.postgres_pool = PostgresPool(mock_mode=mock_mode)
                 self.transaction_repo = TransactionRepository(self.postgres_pool)
-                self.persistence_buffer = PersistenceBuffer(repository=self.transaction_repo)
+                self.persistence_buffer = PersistenceBuffer(
+                    repository=self.transaction_repo,
+                    on_flush_complete=self._on_persistence_flush,
+                )
         else:
             self.persistence_buffer = None
             self.transaction_repo = None
@@ -94,6 +99,7 @@ class FraudConsumer:
         self._is_stopped = False
         self._consumer: Any = None
         self._dlq_producer: Any = None
+        self._paused_partitions: list[Any] = []
 
         # Statistics
         self.processed_count = 0
@@ -101,6 +107,8 @@ class FraudConsumer:
         self.flagged_count = 0
         self.rejected_count = 0
         self.dlq_count = 0
+        self.committed_offsets_count = 0
+        self.backpressure_pause_count = 0
         self.latencies_ms: list[float] = []
         self.published_alerts: list[dict[str, Any]] = []
 
@@ -193,12 +201,91 @@ class FraudConsumer:
         if published:
             self.published_alerts = self.redis_publisher.published_alerts
 
+    def _commit_kafka_message(self, msg: Any, asynchronous: bool = True) -> None:
+        """Commit a Kafka message offset safely."""
+        if self._consumer is None or msg is None:
+            return
+        try:
+            self._consumer.commit(msg, asynchronous=asynchronous)
+            self.committed_offsets_count += 1
+        except Exception as exc:
+            logger.warning("Failed to commit Kafka offset", extra={"error": str(exc)})
+
+    def _on_persistence_flush(self, flushed_metadata: list[Any]) -> None:
+        """
+        Commit highest Kafka offset per partition ONLY after PostgreSQL batch flush succeeds.
+
+        Eliminates the 50 ms crash window where an offset could be committed before
+        the corresponding audit record was durably written to PostgreSQL.
+        """
+        if self._consumer is None or not flushed_metadata:
+            return
+
+        highest_by_tp: dict[tuple[str, int], Any] = {}
+        for msg in flushed_metadata:
+            if msg is None:
+                continue
+            tp = (msg.topic(), msg.partition())
+            prev = highest_by_tp.get(tp)
+            if prev is None or msg.offset() > prev.offset():
+                highest_by_tp[tp] = msg
+
+        for msg in highest_by_tp.values():
+            self._commit_kafka_message(msg, asynchronous=True)
+
+    def _manage_backpressure(self) -> bool:
+        """
+        Pause Kafka partitions when PersistenceBuffer hits high watermark,
+        and resume once queue occupancy drains to or below low watermark.
+
+        Returns True if consumer is currently paused under backpressure.
+        """
+        if self._consumer is None or self.persistence_buffer is None:
+            return False
+
+        if not self._paused_partitions and self.persistence_buffer.is_backpressured:
+            try:
+                assignment = self._consumer.assignment()
+                if assignment:
+                    self._consumer.pause(assignment)
+                    self._paused_partitions = list(assignment)
+                    self.backpressure_pause_count += 1
+                    logger.warning(
+                        "PersistenceBuffer reached high watermark; paused Kafka partitions.",
+                        extra={
+                            "queue_size": self.persistence_buffer.queue.qsize(),
+                            "high_watermark": self.persistence_buffer.high_watermark,
+                            "partitions": len(self._paused_partitions),
+                        },
+                    )
+            except Exception as exc:
+                logger.error(
+                    "Failed to pause Kafka partitions for backpressure", extra={"error": str(exc)}
+                )
+        elif self._paused_partitions and self.persistence_buffer.can_resume:
+            try:
+                self._consumer.resume(self._paused_partitions)
+                logger.info(
+                    "PersistenceBuffer drained below low watermark; resumed Kafka partitions.",
+                    extra={
+                        "queue_size": self.persistence_buffer.queue.qsize(),
+                        "low_watermark": self.persistence_buffer.low_watermark,
+                        "partitions": len(self._paused_partitions),
+                    },
+                )
+                self._paused_partitions = []
+            except Exception as exc:
+                logger.error("Failed to resume Kafka partitions", extra={"error": str(exc)})
+
+        return bool(self._paused_partitions)
+
     async def process_raw_message(
         self,
         raw_payload: str | bytes,
         topic: str | None = None,
         partition: int | None = None,
         offset: int | None = None,
+        kafka_msg: Any = None,
     ) -> dict[str, Any] | None:
         """Process a single Kafka payload end-to-end through validation, Redis, Rules, and ML."""
         t_start = time.perf_counter()
@@ -285,9 +372,9 @@ class FraudConsumer:
         elif not self.mock_mode:
             await self.redis_publisher.publish_stream_event(decision, velocity)
 
-        # 6. Micro-Batched PostgreSQL Persistence
+        # 6. Micro-Batched PostgreSQL Persistence (with backpressure & post-flush offset ack)
         if self.persistence_buffer is not None:
-            await self.persistence_buffer.add(decision)
+            await self.persistence_buffer.add(decision, metadata=kafka_msg, block=True)
 
         # 7. Execute Registered Callback (e.g. for custom downstream consumers)
         if self.on_decision:
@@ -383,10 +470,17 @@ class FraudConsumer:
                         )
                     continue
 
-                # Poll Kafka batch
-                msg = self._consumer.poll(timeout=0.1)
+                # Apply Kafka partition backpressure if PersistenceBuffer is saturated
+                is_paused = self._manage_backpressure()
+
+                # Poll Kafka (even when paused, poll(0) maintains broker heartbeats)
+                msg = self._consumer.poll(timeout=0.0 if is_paused else 0.1)
                 if msg is None:
-                    await asyncio.sleep(0.005)
+                    await asyncio.sleep(
+                        self.persistence_buffer.flush_interval
+                        if is_paused and self.persistence_buffer is not None
+                        else 0.005
+                    )
                     continue
 
                 if msg.error():
@@ -399,18 +493,19 @@ class FraudConsumer:
                         continue
 
                 # Process transaction
-                await self.process_raw_message(
+                decision = await self.process_raw_message(
                     raw_payload=msg.value(),
                     topic=msg.topic(),
                     partition=msg.partition(),
                     offset=msg.offset(),
+                    kafka_msg=msg,
                 )
 
-                # Manual at-least-once commit
-                try:
-                    self._consumer.commit(msg, asynchronous=True)
-                except Exception as exc:
-                    logger.warning("Failed to commit Kafka offset", extra={"error": str(exc)})
+                # Commit immediately only for DLQ poison pills or when persistence is disabled.
+                # Valid persisted decisions commit their Kafka offset inside _on_persistence_flush()
+                # strictly AFTER PostgreSQL batch write confirmation.
+                if decision is None or self.persistence_buffer is None:
+                    self._commit_kafka_message(msg, asynchronous=True)
 
                 # Periodic terminal progress report every 100 messages
                 report_interval = 10 if (max_messages and max_messages <= 100) else 100
@@ -443,19 +538,30 @@ class FraudConsumer:
         self.running = False
         print("\n[*] Gracefully stopping FraudConsumer worker...")
 
-        # Commit final offsets and close consumer
+        # 1. Stop persistence buffer FIRST so residual records flush to PostgreSQL
+        # and trigger _on_persistence_flush() offset commits while Kafka consumer is still open.
+        total_persisted = 0
+        total_batches = 0
+        if self.persistence_buffer is not None:
+            await self.persistence_buffer.stop()
+            total_persisted = self.persistence_buffer.total_flushed
+            total_batches = self.persistence_buffer.batches_count
+
+        # 2. Close Kafka consumer after final post-flush offsets are committed
         if self._consumer is not None and not self.mock_mode:
-            try:
-                self._consumer.commit(asynchronous=False)
-            except Exception:
-                pass
+            if self._paused_partitions:
+                try:
+                    self._consumer.resume(self._paused_partitions)
+                except Exception:
+                    pass
+                self._paused_partitions = []
             try:
                 self._consumer.close()
             except Exception:
                 pass
             self._consumer = None
 
-        # Flush DLQ producer
+        # 3. Flush DLQ producer
         if self._dlq_producer is not None:
             try:
                 self._dlq_producer.flush(timeout=3.0)
@@ -463,17 +569,9 @@ class FraudConsumer:
                 pass
             self._dlq_producer = None
 
-        # Close Redis connection pool and publisher
+        # 4. Close Redis connection pool, publisher, and PostgreSQL pool
         await self.redis_store.close()
         await self.redis_publisher.close()
-
-        # Stop persistence buffer and drain remaining records to PostgreSQL
-        total_persisted = 0
-        total_batches = 0
-        if self.persistence_buffer is not None:
-            await self.persistence_buffer.stop()
-            total_persisted = self.persistence_buffer.total_flushed
-            total_batches = self.persistence_buffer.batches_count
 
         if self.postgres_pool is not None:
             await self.postgres_pool.close()
