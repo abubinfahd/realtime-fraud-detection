@@ -1,5 +1,6 @@
 """Unit tests for the Real-Time Kafka Fraud Consumer Worker."""
 
+import asyncio
 import json
 from datetime import UTC, datetime, timedelta
 from uuid import uuid4
@@ -8,6 +9,7 @@ import pytest
 
 from fraud_detection.schemas.transaction import TransactionEvent
 from fraud_detection.storage.redis_feature_store import RedisFeatureStore
+from fraud_detection.storage.redis_publisher import RedisPublisher
 from fraud_detection.streaming.consumer import FraudConsumer
 
 
@@ -303,3 +305,47 @@ class TestFraudConsumer:
         fraud_consumer.running = True
         await fraud_consumer.stop()
         assert fraud_consumer.running is False
+
+    @pytest.mark.asyncio
+    async def test_start_uses_nonblocking_kafka_poll(
+        self,
+        mock_redis_store: RedisFeatureStore,
+    ) -> None:
+        """Verify FraudConsumer.start() polls Kafka with timeout=0.0 without blocking asyncio."""
+        poll_timeouts: list[float] = []
+        bg_ticks = 0
+
+        class _StubKafkaConsumer:
+            def assignment(self) -> list:
+                return []
+
+            def poll(self, timeout: float = 0.0):
+                poll_timeouts.append(timeout)
+                return None
+
+            def close(self) -> None:
+                pass
+
+        consumer = FraudConsumer(
+            mock_mode=False,
+            redis_store=mock_redis_store,
+            redis_publisher=RedisPublisher(mock_mode=True),
+            enable_persistence=False,
+        )
+        consumer._init_kafka_consumer = lambda: None  # type: ignore[method-assign]
+        consumer._consumer = _StubKafkaConsumer()
+
+        async def _bg_ticker() -> None:
+            nonlocal bg_ticks
+            for _ in range(3):
+                await asyncio.sleep(0.005)
+                bg_ticks += 1
+            consumer.running = False
+
+        ticker_task = asyncio.create_task(_bg_ticker())
+        await consumer.start()
+        await ticker_task
+
+        assert len(poll_timeouts) >= 1
+        assert all(t == 0.0 for t in poll_timeouts)
+        assert bg_ticks == 3

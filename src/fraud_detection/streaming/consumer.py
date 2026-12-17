@@ -473,8 +473,10 @@ class FraudConsumer:
                 # Apply Kafka partition backpressure if PersistenceBuffer is saturated
                 is_paused = self._manage_backpressure()
 
-                # Poll Kafka (even when paused, poll(0) maintains broker heartbeats)
-                msg = self._consumer.poll(timeout=0.0 if is_paused else 0.1)
+                # Non-blocking poll(0.0) avoids freezing the asyncio event loop (and
+                # background PersistenceBuffer flush timers) in librdkafka's C extension.
+                # Even when paused, poll(0.0) keeps broker heartbeats and rebalance alive.
+                msg = self._consumer.poll(timeout=0.0)
                 if msg is None:
                     await asyncio.sleep(
                         self.persistence_buffer.flush_interval
@@ -487,9 +489,11 @@ class FraudConsumer:
                     from confluent_kafka import KafkaError
 
                     if msg.error().code() == KafkaError._PARTITION_EOF:
+                        await asyncio.sleep(0.005)
                         continue
                     else:
                         logger.error("Kafka consumer error", extra={"error": str(msg.error())})
+                        await asyncio.sleep(0.005)
                         continue
 
                 # Process transaction
