@@ -15,6 +15,7 @@ from typing import Any
 
 import joblib
 import numpy as np
+import pandas as pd
 from lightgbm import LGBMClassifier
 from sklearn.ensemble import IsolationForest
 from sklearn.model_selection import train_test_split
@@ -29,6 +30,55 @@ from fraud_detection.ml.preprocessing import preprocess_dataframe
 logger = get_logger(__name__)
 warnings.filterwarnings("ignore", category=UserWarning)
 RANDOM_SEED: int = 42
+
+
+def temporal_train_val_test_split(
+    df: pd.DataFrame,
+    X: pd.DataFrame,
+    y: np.ndarray,
+    train_ratio: float = 0.70,
+    val_ratio: float = 0.15,
+) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, np.ndarray, np.ndarray, np.ndarray, str]:
+    """
+    Split features and labels chronologically (Out-of-Time) to prevent time-travel leakage.
+
+    Falls back to stratified random splitting only if no timestamp column exists.
+    """
+    time_col = next((col for col in ("timestamp", "created_at") if col in df.columns), None)
+    if time_col is None:
+        test_ratio = max(1.0 - train_ratio - val_ratio, 0.05)
+        X_train_val, X_test, y_train_val, y_test = train_test_split(
+            X, y, test_size=test_ratio, stratify=y, random_state=RANDOM_SEED
+        )
+        val_rel = val_ratio / max(train_ratio + val_ratio, 1e-9)
+        X_train, X_val, y_train, y_val = train_test_split(
+            X_train_val,
+            y_train_val,
+            test_size=val_rel,
+            stratify=y_train_val,
+            random_state=RANDOM_SEED,
+        )
+        return X_train, X_val, X_test, y_train, y_val, y_test, "stratified_random"
+
+    ts = pd.to_datetime(df[time_col], utc=True)
+    order = np.argsort(ts.to_numpy(), kind="mergesort")
+
+    X_sorted = X.iloc[order].reset_index(drop=True)
+    y_sorted = y[order]
+
+    n = len(X_sorted)
+    train_end = int(n * train_ratio)
+    val_end = int(n * (train_ratio + val_ratio))
+
+    return (
+        X_sorted.iloc[:train_end],
+        X_sorted.iloc[train_end:val_end],
+        X_sorted.iloc[val_end:],
+        y_sorted[:train_end],
+        y_sorted[train_end:val_end],
+        y_sorted[val_end:],
+        "temporal_oot",
+    )
 
 
 def train_and_evaluate(
@@ -46,15 +96,12 @@ def train_and_evaluate(
     df = load_or_generate_dataset(filepath=dataset_file)
     X, y = preprocess_dataframe(df)
 
-    # 2. Stratified Train / Validation / Test Split (70% / 15% / 15%)
-    X_train_val, X_test, y_train_val, y_test = train_test_split(
-        X, y, test_size=0.15, stratify=y, random_state=RANDOM_SEED
-    )
-    X_train, X_val, y_train, y_val = train_test_split(
-        X_train_val, y_train_val, test_size=0.17647, stratify=y_train_val, random_state=RANDOM_SEED
+    # 2. Chronological Out-of-Time (OOT) Train / Validation / Test Split (70% / 15% / 15%)
+    X_train, X_val, X_test, y_train, y_val, y_test, split_strategy = temporal_train_val_test_split(
+        df, X, y
     )
 
-    print("[*] Dataset split summary:")
+    print(f"[*] Dataset split summary ({split_strategy}):")
     print(
         f"    - Training:   {len(X_train):,} samples (Fraud: {y_train.sum()} | {y_train.mean():.2%})"
     )
@@ -164,6 +211,7 @@ def train_and_evaluate(
     bundle = {
         "version": "1.0.0",
         "trained_at": datetime.now(UTC).isoformat(),
+        "split_strategy": split_strategy,
         "feature_names": FEATURE_NAMES,
         "supervised_model": lgb_model,
         "unsupervised_model": iso_forest,
