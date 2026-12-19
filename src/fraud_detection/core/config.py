@@ -23,8 +23,16 @@ class Settings(BaseSettings):
 
     # Environment
     ENVIRONMENT: str = "development"
+    USE_MOCK_STORES: bool | None = None
     LOG_LEVEL: str = "INFO"
     JSON_LOGS: bool = True
+
+    @property
+    def use_mock_stores(self) -> bool:
+        """Whether storage/Redis clients should use in-memory mock mode."""
+        if self.USE_MOCK_STORES is not None:
+            return self.USE_MOCK_STORES
+        return self.ENVIRONMENT != "production"
 
     # PostgreSQL Configuration
     POSTGRES_USER: str = "postgres"

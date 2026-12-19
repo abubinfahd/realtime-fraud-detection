@@ -21,10 +21,11 @@ from fraud_detection.api.routes import alerts, health, metrics, ws
 from fraud_detection.api.websocket_manager import manager
 from fraud_detection.core.config import settings
 from fraud_detection.core.logger import get_logger
-from fraud_detection.ml.features import extract_features
 from fraud_detection.ml.inference import InferenceEngine
+from fraud_detection.rules.rule_engine import RuleEngine
 from fraud_detection.schemas.transaction import TransactionEvent
 from fraud_detection.storage.postgres_pool import PostgresPool
+from fraud_detection.storage.redis_feature_store import RedisFeatureStore
 from fraud_detection.storage.redis_publisher import RedisPublisher
 from fraud_detection.storage.transaction_repository import TransactionRepository
 
@@ -45,6 +46,12 @@ class PredictionResponse(BaseModel):
     )
     latency_ms: float = Field(
         ..., ge=0.0, description="End-to-end inference execution latency in ms"
+    )
+    rule_violations: list[str] = Field(
+        default_factory=list, description="Triggered deterministic rule codes"
+    )
+    reasons: list[str] = Field(
+        default_factory=list, description="Human-readable rule evaluation reasons"
     )
 
 
@@ -101,15 +108,20 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         app.state.inference_engine = None
 
     # 2. Initialize PostgreSQL persistence layer
-    pg_pool = PostgresPool(mock_mode=settings.ENVIRONMENT != "production")
+    pg_pool = PostgresPool(mock_mode=settings.use_mock_stores)
     await pg_pool.initialize()
     app.state.postgres_pool = pg_pool
     app.state.transaction_repo = TransactionRepository(pg_pool)
 
-    # 3. Initialize Redis Pub/Sub publisher
-    redis_pub = RedisPublisher(mock_mode=settings.ENVIRONMENT != "production")
+    # 3. Initialize Redis Pub/Sub publisher & read-only Feature Store + RuleEngine
+    redis_pub = RedisPublisher(mock_mode=settings.use_mock_stores)
     await redis_pub.initialize()
     app.state.redis_publisher = redis_pub
+
+    redis_feature_store = RedisFeatureStore(mock_mode=settings.use_mock_stores)
+    await redis_feature_store.initialize()
+    app.state.redis_feature_store = redis_feature_store
+    app.state.rule_engine = RuleEngine()
 
     # 4. Launch background Redis-to-WebSocket bridge task
     bridge_task = asyncio.create_task(_redis_pubsub_bridge(app, redis_pub))
@@ -125,6 +137,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     except (asyncio.CancelledError, asyncio.TimeoutError):
         pass
 
+    await redis_feature_store.close()
     await redis_pub.close()
     await pg_pool.close()
 
@@ -238,12 +251,31 @@ def create_app() -> FastAPI:
                     detail="Model bundle not loaded. Run 'uv run fraud-train' first.",
                 )
 
-        # Extract features conforming to canonical 10-feature contract
-        raw_dict = event.model_dump()
-        feature_vector = extract_features(transaction=raw_dict)
+        # Retrieve read-only trailing velocity & geolocation context if available
+        raw_dict = event.model_dump(mode="json")
+        redis_store: RedisFeatureStore | None = getattr(app.state, "redis_feature_store", None)
+        velocity: dict[str, float] | None = None
+        last_location: dict[str, Any] | None = None
+        if redis_store is not None:
+            velocity = await redis_store.get_velocity_features(
+                user_id=event.user_id,
+                current_amount=event.amount,
+                timestamp=event.timestamp,
+            )
+            last_location = await redis_store.get_last_location(event.user_id)
 
-        # Execute sub-millisecond CPU scoring
-        result = engine.predict(feature_vector)
+        # Evaluate deterministic compliance/fraud rules and run hybrid scoring
+        rule_engine: RuleEngine = getattr(app.state, "rule_engine", None) or RuleEngine()
+        rule_result = rule_engine.evaluate(
+            transaction=raw_dict,
+            velocity=velocity,
+            last_location=last_location,
+        )
+        result = engine.score_transaction(
+            transaction=raw_dict,
+            velocity=velocity,
+            rule_result=rule_result,
+        )
 
         return PredictionResponse(
             transaction_id=event.transaction_id,
@@ -252,6 +284,8 @@ def create_app() -> FastAPI:
             fraud_probability=result["fraud_probability"],
             anomaly_score=result["anomaly_score"],
             latency_ms=result["latency_ms"],
+            rule_violations=result["rule_violations"],
+            reasons=result["reasons"],
         )
 
     return app

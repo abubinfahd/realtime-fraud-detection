@@ -125,3 +125,64 @@ class TestAPIEndpoints:
         assert status_data["status"] == "active"
         assert status_data["runs_count"] >= 1
         assert "registry" in status_data
+
+    def test_use_mock_stores_config_flag(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Verify USE_MOCK_STORES explicitly overrides ENVIRONMENT fallback."""
+        from fraud_detection.core.config import Settings
+
+        monkeypatch.setenv("ENVIRONMENT", "development")
+        assert Settings().use_mock_stores is True
+
+        monkeypatch.setenv("USE_MOCK_STORES", "false")
+        assert Settings().use_mock_stores is False
+
+        monkeypatch.setenv("ENVIRONMENT", "production")
+        monkeypatch.setenv("USE_MOCK_STORES", "true")
+        assert Settings().use_mock_stores is True
+
+    def test_predict_applies_velocity_and_rule_engine(
+        self,
+        client: TestClient,
+        sample_transaction_dict: dict,
+    ) -> None:
+        """Verify POST /api/v1/predict queries Redis velocity/location and runs RuleEngine."""
+        from unittest.mock import AsyncMock, MagicMock
+
+        mock_engine = MagicMock()
+        mock_engine.score_transaction.return_value = {
+            "status": "REJECTED",
+            "risk_score": 1.0,
+            "fraud_probability": 0.12,
+            "anomaly_score": 0.15,
+            "latency_ms": 0.42,
+            "rule_violations": ["RULE_04"],
+            "reasons": ["Sanctioned jurisdiction"],
+        }
+        mock_store = MagicMock()
+        mock_store.get_velocity_features = AsyncMock(
+            return_value={
+                "tx_count_1m": 2.0,
+                "tx_sum_1m": 150.0,
+                "tx_count_10m": 3.0,
+                "tx_sum_10m": 250.0,
+                "avg_amount_10m": 83.33,
+                "amount_to_avg_ratio": 1.0,
+            }
+        )
+        mock_store.get_last_location = AsyncMock(return_value=None)
+
+        client.app.state.inference_engine = mock_engine
+        client.app.state.redis_feature_store = mock_store
+
+        payload = {**sample_transaction_dict, "location_country": "IR"}
+        resp = client.post("/api/v1/predict", json=payload)
+        assert resp.status_code == 200
+        data = resp.json()
+
+        assert data["status"] == "REJECTED"
+        assert data["rule_violations"] == ["RULE_04"]
+        mock_store.get_velocity_features.assert_awaited_once()
+        mock_store.get_last_location.assert_awaited_once()
+        call_kwargs = mock_engine.score_transaction.call_args.kwargs
+        assert call_kwargs["velocity"]["tx_count_1m"] == 2.0
+        assert call_kwargs["rule_result"].is_rejected is True
