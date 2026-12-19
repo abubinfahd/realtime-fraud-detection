@@ -77,14 +77,18 @@ class Settings(BaseSettings):
     KAFKA_TOPIC_DLQ: str = "transactions-dlq"
     KAFKA_CONSUMER_GROUP: str = "fraud-inference-engine"
 
-    # Kafka Producer Tuning
+    # Kafka Producer Tuning & Topic Durability
     KAFKA_PRODUCER_CLIENT_ID: str = "fraud-synthetic-producer"
-    KAFKA_PRODUCER_ACKS: str = "1"
+    KAFKA_PRODUCER_ACKS: str = "all"
+    KAFKA_PRODUCER_ENABLE_IDEMPOTENCE: bool = True
     KAFKA_PRODUCER_LINGER_MS: int = 5
     KAFKA_PRODUCER_BATCH_NUM_MESSAGES: int = 1000
     KAFKA_PRODUCER_COMPRESSION_TYPE: str = "snappy"
     KAFKA_PRODUCER_QUEUE_MAX_MESSAGES: int = 100000
     KAFKA_PRODUCER_QUEUE_MAX_KBYTES: int = 65536
+    KAFKA_TOPIC_PARTITIONS: int = 3
+    KAFKA_TOPIC_REPLICATION_FACTOR: int = 1
+    KAFKA_TOPIC_MIN_INSYNC_REPLICAS: int = 1
 
     # Model Inference & Decision Thresholds
     FRAUD_THRESHOLD_LOW: float = 0.40

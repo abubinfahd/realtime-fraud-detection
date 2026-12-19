@@ -22,7 +22,11 @@ class TestProducerConfig:
         assert config.bootstrap_servers == "localhost:9092"
         assert config.topic == "transactions"
         assert config.client_id == "fraud-synthetic-producer"
-        assert config.acks == "1"
+        assert config.acks == "all"
+        assert config.enable_idempotence is True
+        assert config.topic_partitions == 3
+        assert config.topic_replication_factor == 1
+        assert config.topic_min_insync_replicas == 1
         assert config.linger_ms == 5
         assert config.batch_num_messages == 1000
         assert config.compression_type == "snappy"
@@ -35,7 +39,8 @@ class TestProducerConfig:
         config = ProducerConfig(
             bootstrap_servers="broker.prod:9092",
             client_id="custom-producer",
-            acks="all",
+            acks="1",
+            enable_idempotence=True,
             linger_ms=10,
             batch_num_messages=500,
             compression_type="zstd",
@@ -44,6 +49,7 @@ class TestProducerConfig:
         assert conf_dict["bootstrap.servers"] == "broker.prod:9092"
         assert conf_dict["client.id"] == "custom-producer"
         assert conf_dict["acks"] == "all"
+        assert conf_dict["enable.idempotence"] is True
         assert conf_dict["linger.ms"] == 10
         assert conf_dict["batch.num.messages"] == 500
         assert conf_dict["compression.type"] == "zstd"

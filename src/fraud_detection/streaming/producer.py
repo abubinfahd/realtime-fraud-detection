@@ -144,13 +144,21 @@ class TransactionProducer:
             metadata = admin.list_topics(timeout=5.0)
             if self.config.topic not in metadata.topics:
                 logger.info(
-                    "Topic does not exist. Creating with 3 partitions",
-                    extra={"topic": self.config.topic, "partitions": 3},
+                    "Topic does not exist. Creating topic",
+                    extra={
+                        "topic": self.config.topic,
+                        "partitions": self.config.topic_partitions,
+                        "replication_factor": self.config.topic_replication_factor,
+                        "min_insync_replicas": self.config.topic_min_insync_replicas,
+                    },
                 )
                 topic = NewTopic(
                     topic=self.config.topic,
-                    num_partitions=3,
-                    replication_factor=1,
+                    num_partitions=self.config.topic_partitions,
+                    replication_factor=self.config.topic_replication_factor,
+                    config={
+                        "min.insync.replicas": str(self.config.topic_min_insync_replicas),
+                    },
                 )
                 fs = admin.create_topics([topic], operation_timeout=5.0)
                 for t, f in fs.items():
