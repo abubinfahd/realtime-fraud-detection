@@ -32,6 +32,12 @@ A production-grade, distributed, event-driven streaming system for **real-time f
   - [4.5 Stage 7: PostgreSQL Micro-Batching Persistence Buffer](#45-stage-7-postgresql-micro-batching-persistence-buffer)
   - [4.6 Stage 8: Real-Time Threat Alert Listener](#46-stage-8-real-time-threat-alert-listener)
   - [4.7 Stage 9: FastAPI WebSocket Gateway & REST Hub](#47-stage-9-fastapi-websocket-gateway--rest-hub)
+  - [4.12 AWS Cloud Deployment Guide (Option 1 & Option 2)](#412-aws-cloud-deployment-guide-option-1--option-2)
+    - [Option Comparison (EC2 vs Enterprise Managed AWS)](#option-comparison)
+    - [Step 0: Billing Guardrail & Prerequisites](#step-0-billing-guardrail--prerequisites-both-options)
+    - [Option 1: Single EC2 VM + Docker Compose ($100 Free Tier Recommended)](#option-1-single-ec2-vm--docker-compose-recommended-for-100-free-tier)
+    - [Option 2: Enterprise Managed AWS (EKS + MSK + RDS + ElastiCache + ALB)](#option-2-enterprise-managed-aws-eks--msk--rds--elasticache--alb)
+    - [AWS Troubleshooting Quick Reference](#aws-troubleshooting-quick-reference)
 - [5. How the Detection Engine Works (Under the Hood)](#5-how-the-detection-engine-works-under-the-hood)
   - [5.1 Hybrid Machine Learning Model](#51-hybrid-machine-learning-model)
   - [5.2 Deterministic Security & Compliance Rules](#52-deterministic-security--compliance-rules)
@@ -369,6 +375,511 @@ bash infra/azure/deploy_azure.sh --deploy
 bash infra/azure/deploy_azure.sh --hibernate
 bash infra/azure/deploy_azure.sh --teardown
 ```
+
+### 4.12 AWS Cloud Deployment Guide (Option 1 & Option 2)
+
+This repository can be deployed on AWS using either a **cost-optimized single EC2 VM** (best for a **$100 AWS Free Tier / credit** budget and short demos) or a **full enterprise managed architecture** (`VPC` + `EKS` + `MSK` + `RDS` + `ElastiCache` + `ALB` + `ECR` + `Secrets Manager`).
+
+#### Option Comparison
+
+| Dimension | Option 1: Single EC2 + Docker Compose | Option 2: Enterprise Managed AWS |
+| :--- | :--- | :--- |
+| **Stack** | 1x EC2 (`t3.xlarge` or `t3.large` + swap) running all 6 containers via `docker-compose.prod.yml` | EKS (or ECS Fargate) + Amazon MSK (3 brokers) + RDS PostgreSQL 16 + ElastiCache Redis 7 + ALB + ECR + Secrets Manager |
+| **Setup Time** | ~10 minutes | ~45–60 minutes |
+| **2-Hour Test Cost** | **~$0.30–$0.40** (`t3.xlarge`) | **~$1.50–$4.00** (only if deleted immediately after testing!) |
+| **Idle Billing Risk** | **Low** (`Stop` stops compute billing; only small EBS fee) | **High** (EKS Control Plane, NAT Gateway, ALB, MSK bill hourly even with 0 traffic until **deleted**) |
+| **High Availability** | Single-node (dev/demo/portfolio) | Multi-AZ HA, auto-scaling, managed failover |
+| **Best For** | Quick live deployment, demos, interviews on $100 budget | Real production workloads & hands-on enterprise cloud learning |
+
+> [!WARNING]
+> **Critical for $100 AWS Credit Users:** Never leave **Option 2** (`EKS`, `MSK`, `RDS`, `ElastiCache`, `NAT Gateway`, `ALB`) running overnight. Stopping nodes does **not** stop all hourly charges—always complete the [Cleanup Checklist](#option-2-full-cleanup-checklist-avoid-hidden-billing) as soon as testing finishes.
+
+---
+
+#### Step 0: Billing Guardrail & Prerequisites (Both Options)
+
+1. **Create an AWS Billing Budget Alert first:**
+   - Open **AWS Console → Billing and Cost Management → Budgets → Create budget**.
+   - Choose **Cost budget** (Monthly), set amount to **`$50`** (or **`$80`**), and configure email alerts at **50%**, **80%**, and **100%**.
+2. **Choose a low-latency AWS Region** (e.g., `ap-south-1` Mumbai, `ap-southeast-1` Singapore, or `us-east-1` N. Virginia). Keep all resources in the **same region** to avoid cross-region data transfer fees.
+3. *(Optional for Option 2)* Install local CLI tools:
+   - `aws` CLI v2 (`aws configure`)
+   - `kubectl`
+   - `eksctl` (or Terraform)
+   - `docker` (with Buildx)
+
+---
+
+#### Option 1: Single EC2 VM + Docker Compose (Recommended for $100 Free Tier)
+
+All 6 services in [`docker-compose.prod.yml`](docker-compose.prod.yml) have the following memory limits (**~9.2 GB total**):
+
+| Service | Container Name | Memory Limit | Exposed Port |
+| :--- | :--- | :--- | :--- |
+| `kafka` (KRaft) | `fraud-kafka` | `2560m` (JVM `-Xmx1536M`) | `127.0.0.1:9092` (internal only) |
+| `postgres` (16) | `fraud-postgres` | `2048m` | `127.0.0.1:5432` (internal only) |
+| `consumer` | `fraud-consumer` | `2048m` | — |
+| `redis` (7) | `fraud-redis` | `1024m` (`maxmemory 768mb`) | `127.0.0.1:6379` (internal only) |
+| `api` (FastAPI) | `fraud-api` | `1024m` | `80:8000` and `8000:8000` |
+| `producer` | `fraud-producer` | `512m` | — |
+
+##### 1.1 Launch the EC2 Instance
+In **AWS Console → EC2 → Launch instance**:
+- **Name:** `fraud-detection-demo`
+- **AMI:** `Ubuntu Server 24.04 LTS (HVM), SSD Volume Type` (`64-bit x86`)
+- **Instance type:**
+  - **Recommended (short test, zero tweaking):** `t3.xlarge` (4 vCPU, **16 GB RAM**)
+  - **Budget alternative (longer uptime):** `t3.large` (2 vCPU, **8 GB RAM**) + **4 GB swap file** (Step 1.3)
+- **Key pair:** Create a new RSA `.pem` key pair (e.g., `fraud-demo-key.pem`) and store it safely.
+- **Storage:** **`30 GiB` `gp3`** root volume *(do not leave at default `8 GiB` — Docker images and Kafka/Postgres volumes need extra space)*.
+- **Security Group (Firewall Rules):**
+
+| Type | Protocol | Port | Source | Purpose |
+| :--- | :--- | :--- | :--- | :--- |
+| SSH | TCP | `22` | **My IP** | Secure SSH access only from your machine |
+| HTTP | TCP | `80` | `0.0.0.0/0` | FastAPI gateway, `/dashboard/`, `/mlops`, WebSocket |
+| HTTPS | TCP | `443` | `0.0.0.0/0` | *(Optional)* Enable only if configuring a domain + SSL |
+
+> Keep ports `9092`, `5432`, and `6379` **closed** in the Security Group. `docker-compose.prod.yml` already binds them to `127.0.0.1`.
+
+##### 1.2 SSH into the EC2 Instance
+```bash
+# On Linux / macOS / WSL (restrict key permissions first):
+chmod 400 ~/Downloads/fraud-demo-key.pem
+ssh -i ~/Downloads/fraud-demo-key.pem ubuntu@<EC2_PUBLIC_IP>
+
+# On Windows PowerShell:
+ssh -i "$HOME\Downloads\fraud-demo-key.pem" ubuntu@<EC2_PUBLIC_IP>
+```
+
+##### 1.3 Install Docker Engine, Compose Plugin & Optional Swap
+```bash
+# 1. Update packages & install prerequisites
+sudo apt-get update && sudo apt-get upgrade -y
+sudo apt-get install -y ca-certificates curl gnupg git
+
+# 2. Install official Docker Engine + Compose v2 plugin
+sudo install -m 0755 -d /etc/apt/keyrings
+curl -fsSL https://download.docker.com/linux/ubuntu/gpg | sudo gpg --dearmor -o /etc/apt/keyrings/docker.gpg
+sudo chmod a+r /etc/apt/keyrings/docker.gpg
+echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.gpg] https://download.docker.com/linux/ubuntu $(. /etc/os-release && echo "$VERSION_CODENAME") stable" | sudo tee /etc/apt/sources.list.d/docker.list > /dev/null
+sudo apt-get update
+sudo apt-get install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+
+# 3. Allow 'ubuntu' user to run docker without sudo
+sudo usermod -aG docker ubuntu
+newgrp docker
+
+# 4. Verify Docker & Compose
+docker --version && docker compose version
+
+# 5. (Required ONLY if you chose t3.large 8 GB RAM — skip on t3.xlarge)
+sudo fallocate -l 4G /swapfile
+sudo chmod 600 /swapfile
+sudo mkswap /swapfile
+sudo swapon /swapfile
+echo '/swapfile none swap sw 0 0' | sudo tee -a /etc/fstab
+free -h
+```
+
+##### 1.4 Clone Repository & Create `.env`
+```bash
+git clone https://github.com/abubinfahd/realtime-fraud-detection.git
+cd realtime-fraud-detection
+
+# Optional: switch to aws-deploy branch if deploying from this branch
+git checkout aws-deploy
+
+# Create production .env file (replace CHANGE_ME with a strong random password)
+cat <<'EOF' > .env
+POSTGRES_USER=postgres
+POSTGRES_PASSWORD=CHANGE_ME_STRONG_PASSWORD_123
+POSTGRES_DB=fraud_detection
+KAFKA_CLUSTER_ID=MkU3OEVBNTcwNTJENDM2Qk
+PRODUCER_TARGET_TPS=25
+PRODUCER_ANOMALY_RATE=0.05
+CONTAINER_REGISTRY=ghcr.io/abubinfahd/realtime-fraud-detection
+IMAGE_TAG=latest
+EOF
+```
+
+##### 1.5 Start the 6-Service Production Stack
+Choose **Path A** (fastest, uses prebuilt GHCR images) or **Path B** (builds images directly on EC2):
+
+**Path A — Pull prebuilt images from GHCR (Recommended):**
+```bash
+# Only needed if GHCR packages are private:
+# echo "<GITHUB_PAT_WITH_READ_PACKAGES>" | docker login ghcr.io -u <GITHUB_USERNAME> --password-stdin
+
+docker compose -f docker-compose.prod.yml pull
+docker compose -f docker-compose.prod.yml up -d
+```
+
+**Path B — Build images directly on EC2 (No GHCR access required):**
+> [!IMPORTANT]
+> `artifacts/*` is gitignored, so `artifacts/fraud_model.joblib` is **not** in Git. Both `Dockerfile.api` and `Dockerfile.consumer` copy this file at build time—train it once before building locally!
+
+```bash
+# 1. Install uv & generate artifacts/fraud_model.joblib
+curl -LsSf https://astral.sh/uv/install.sh | sh
+source "$HOME/.local/bin/env"
+uv sync
+uv run fraud-train
+
+# 2. Build all 3 application images & start the full 6-service stack
+docker compose -f docker-compose.prod.yml up -d --build
+```
+
+##### 1.6 Verify Deployment & Test Live Endpoints
+Wait ~30–60 seconds for Kafka, PostgreSQL, and Redis healthchecks to turn green:
+```bash
+# 1. Check all 6 containers are Up (healthy where defined)
+docker compose -f docker-compose.prod.yml ps
+
+# 2. Tail logs if any service is restarting
+docker compose -f docker-compose.prod.yml logs -f --tail=50 api consumer producer
+
+# 3. Verify database ingestion
+docker compose -f docker-compose.prod.yml exec postgres \
+  psql -U postgres -d fraud_detection -c "SELECT status, count(*), round(avg(risk_score), 4) AS avg_risk FROM transactions GROUP BY status;"
+
+# 4. Verify Redis velocity keys
+docker compose -f docker-compose.prod.yml exec redis redis-cli KEYS "user:*:tx_history" | head -n 5
+
+# 5. Probe API health locally on the VM
+curl -s http://localhost/healthz | python3 -m json.tool
+```
+
+Open these URLs in your browser (replace `<EC2_PUBLIC_IP>`):
+- **Live Operations Dashboard (WebSocket):** `http://<EC2_PUBLIC_IP>/dashboard/`
+- **MLOps Mission Control:** `http://<EC2_PUBLIC_IP>/mlops`
+- **Swagger UI (test `POST /api/v1/predict`):** `http://<EC2_PUBLIC_IP>/docs`
+- **Health Probe:** `http://<EC2_PUBLIC_IP>/healthz`
+- **Gateway Metrics:** `http://<EC2_PUBLIC_IP>/api/v1/metrics`
+
+##### 1.7 *(Optional)* Enable HTTPS (`wss://`) with Caddy + Domain
+If you point a domain (e.g., `fraud.example.com`) `A` record to `<EC2_PUBLIC_IP>`:
+1. Open **HTTPS (`443`)** in the EC2 Security Group.
+2. Remap `fraud-api` in `docker-compose.prod.yml` so host port `80` is free for Caddy (leave `"8000:8000"`).
+3. Install Caddy and configure `/etc/caddy/Caddyfile`:
+   ```caddyfile
+   fraud.example.com {
+       reverse_proxy localhost:8000
+   }
+   ```
+4. `sudo systemctl reload caddy` — Caddy automatically provisions a Let's Encrypt TLS certificate and upgrades WebSockets to `wss://`.
+
+##### 1.8 Stop or Terminate After Testing (Save Your $100 Credit)
+- **Pause & resume later (keeps data & images):**
+  - AWS Console → **EC2 → Instances → Select instance → Instance state → Stop instance**
+  - *(Compute billing stops immediately; only `30 GiB gp3` EBS storage accrues ~$2.40/month if left stopped.)*
+- **Delete completely ($0 ongoing cost):**
+  - AWS Console → **EC2 → Instances → Select instance → Instance state → Terminate instance** (confirm EBS volume deletes on termination).
+
+---
+
+#### Option 2: Enterprise Managed AWS (EKS + MSK + RDS + ElastiCache + ALB)
+
+This architecture mirrors a real high-availability financial production platform across multiple Availability Zones (AZs):
+
+```mermaid
+flowchart TD
+    USER["Users / Analysts\n(HTTPS + WSS)"] --> ALB["AWS Application Load Balancer\n(ACM TLS + WAF, Public Subnets)"]
+
+    subgraph VPC["AWS VPC (Multi-AZ)"]
+        subgraph EKS["Amazon EKS Cluster (Private Subnets)"]
+            API["fraud-api Deployment\n(2+ Replicas, Port 8000)"]
+            CONS["fraud-consumer Deployment\n(3 Replicas = 3 Partitions)"]
+            PROD["fraud-producer Deployment\n(1 Replica)"]
+        end
+
+        MSK[("Amazon MSK (Kafka)\n3 Brokers | RF=3 | min.ISR=2")]
+        RDS[("Amazon RDS PostgreSQL 16\nMulti-AZ")]
+        REDIS[("Amazon ElastiCache Redis 7\nReplication Group (Multi-AZ)")]
+    end
+
+    ECR["Amazon ECR\n(Container Images)"] -.-> EKS
+    SM["AWS Secrets Manager\n+ IRSA IAM Roles"] -.-> EKS
+    S3["Amazon S3\n(Model Artifacts)"] -.-> EKS
+    CW["CloudWatch Logs & Metrics"]
+    EKS --> CW
+
+    ALB --> API
+    PROD -->|acks=all + idempotence| MSK
+    MSK --> CONS
+    CONS <--> REDIS
+    CONS --> RDS
+    API <--> REDIS
+    API --> RDS
+```
+
+> [!WARNING]
+> **Codebase Compatibility Notes (Read Before Deploying Option 2):**
+> 1. **Amazon MSK Auth/TLS:** `src/fraud_detection/streaming/config.py` (`to_librdkafka_dict`) and `FraudConsumer` currently configure `librdkafka` without `security.protocol=SSL` or `SASL_SSL`. For a quick lab test inside private subnets, select **Unauthenticated access (plaintext port `9092`)** restricted strictly by Security Group to the EKS node group SG. For hardened production TLS/IAM, add `security.protocol` / `sasl.*` settings to `ProducerConfig` and `FraudConsumer`.
+> 2. **ElastiCache Redis TLS:** `Settings.redis_url` in `src/fraud_detection/core/config.py` uses the `redis://` scheme (not `rediss://`). For quick testing inside private subnets, disable in-transit encryption (locked down by SG), or update `redis_url` to `rediss://` when enabling encryption in transit.
+> 3. **ElastiCache Mode:** Create the Redis replication group with **Cluster mode disabled** so atomic multi-command Lua scripts (`user:{id}:tx_history`) and Redis Pub/Sub (`channel:fraud-alerts`) work identically to standalone Redis.
+> 4. **Kafka Durability Env Vars:** This repo already defaults to `KAFKA_PRODUCER_ACKS=all` and `KAFKA_PRODUCER_ENABLE_IDEMPOTENCE=true`, and exposes `KAFKA_TOPIC_PARTITIONS`, `KAFKA_TOPIC_REPLICATION_FACTOR`, and `KAFKA_TOPIC_MIN_INSYNC_REPLICAS`.
+
+##### 2.1 Set Shell Variables
+```bash
+export AWS_REGION="ap-south-1"   # Change to your preferred region
+export AWS_ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
+export PROJECT="fraud-detection"
+export CLUSTER_NAME="eks-fraud-demo"
+```
+
+##### 2.2 Build & Push All 3 Images to Amazon ECR
+Remember to train `artifacts/fraud_model.joblib` first if it does not exist locally:
+```bash
+# 1. Ensure model artifact exists (gitignored!)
+uv sync && uv run fraud-train
+
+# 2. Create 3 ECR repositories
+for svc in fraud-api fraud-consumer fraud-producer; do
+  aws ecr create-repository --repository-name "$svc" --region "$AWS_REGION" || true
+done
+
+# 3. Login Docker to ECR
+aws ecr get-login-password --region "$AWS_REGION" | \
+  docker login --username AWS --password-stdin "${AWS_ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com"
+
+# 4. Build & push linux/amd64 images
+for svc in api consumer producer; do
+  docker build --platform linux/amd64 -f "Dockerfile.${svc}" -t "fraud-${svc}:latest" .
+  docker tag "fraud-${svc}:latest" "${AWS_ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com/fraud-${svc}:latest"
+  docker push "${AWS_ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com/fraud-${svc}:latest"
+done
+```
+
+##### 2.3 Provision VPC & EKS Cluster (with `eksctl`)
+```bash
+# Creates a dedicated Multi-AZ VPC (public + private subnets + NAT) and EKS cluster (~15–20 min)
+eksctl create cluster \
+  --name "$CLUSTER_NAME" \
+  --region "$AWS_REGION" \
+  --nodegroup-name "fraud-workers" \
+  --node-type "t3.medium" \
+  --nodes 2 \
+  --nodes-min 2 \
+  --nodes-max 4 \
+  --managed \
+  --node-private-networking
+
+# Capture VPC ID, Private Subnets, and Worker Security Group for RDS / Redis / MSK
+export VPC_ID=$(aws eks describe-cluster --name "$CLUSTER_NAME" --region "$AWS_REGION" \
+  --query "cluster.resourcesVpcConfig.vpcId" --output text)
+export NODE_SG=$(aws eks describe-cluster --name "$CLUSTER_NAME" --region "$AWS_REGION" \
+  --query "cluster.resourcesVpcConfig.clusterSecurityGroupId" --output text)
+echo "VPC_ID=$VPC_ID | NODE_SG=$NODE_SG"
+```
+
+##### 2.4 Provision Managed Data Services (in the SAME VPC & Private Subnets)
+Create dedicated Security Groups allowing **only `$NODE_SG`** inbound access:
+- **RDS PostgreSQL 16** (`db.t4g.micro` or `db.t3.small` for testing; `Multi-AZ` enabled for real prod):
+  - Inbound SG rule: TCP `5432` from `$NODE_SG`
+  - Initial DB name: `fraud_detection`, Master user: `postgres`, strong password
+  - **Initialize schema** (from a bastion/temporary pod inside the VPC):
+    ```bash
+    psql "postgresql://postgres:<DB_PASSWORD>@<RDS_ENDPOINT>:5432/fraud_detection" -f database/init.sql
+    ```
+- **Amazon ElastiCache for Redis 7** (`cache.t4g.micro` for testing; Multi-AZ Replication Group with **Cluster mode disabled** for prod):
+  - Inbound SG rule: TCP `6379` from `$NODE_SG`
+  - Encryption in transit: **Disabled** (unless you update `Settings.redis_url` to `rediss://`)
+- **Amazon MSK (Managed Streaming for Apache Kafka)** *(takes ~20–30 min to create)*:
+  - 3 brokers across 3 AZs (`kafka.t3.small` for lab tests; `kafka.m5.large`+ for prod)
+  - Inbound SG rule: TCP `9092` (plaintext) from `$NODE_SG`
+  - Access control: **Unauthenticated plaintext** (see compatibility note above; lock down strictly via SG!)
+  - Copy the **Plaintext Bootstrap Brokers** string (e.g., `b-1.xxx:9092,b-2.xxx:9092,b-3.xxx:9092`).
+  - Configure topic durability (`KAFKA_TOPIC_REPLICATION_FACTOR=3`, `KAFKA_TOPIC_MIN_INSYNC_REPLICAS=2`, `KAFKA_TOPIC_PARTITIONS=3`).
+
+*(Optional Production Hardening)*:
+- Store `POSTGRES_PASSWORD` (and `REDIS_PASSWORD` if enabled) in **AWS Secrets Manager** and sync via **External Secrets Operator** with **IRSA** (IAM Roles for Service Accounts) instead of static Kubernetes Secrets.
+- Upload `artifacts/fraud_model.joblib` to a versioned **S3 bucket** to decouple model updates from Docker image rebuilds.
+
+##### 2.5 Deploy Kubernetes Manifests to EKS
+1. Create namespace and secret:
+   ```bash
+   kubectl create namespace fraud
+
+   kubectl -n fraud create secret generic fraud-secrets \
+     --from-literal=POSTGRES_USER="postgres" \
+     --from-literal=POSTGRES_PASSWORD="<RDS_PASSWORD>"
+
+   kubectl -n fraud create configmap fraud-config \
+     --from-literal=ENVIRONMENT="production" \
+     --from-literal=USE_MOCK_STORES="false" \
+     --from-literal=POSTGRES_HOST="<RDS_ENDPOINT>" \
+     --from-literal=POSTGRES_PORT="5432" \
+     --from-literal=POSTGRES_DB="fraud_detection" \
+     --from-literal=REDIS_HOST="<ELASTICACHE_PRIMARY_ENDPOINT>" \
+     --from-literal=REDIS_PORT="6379" \
+     --from-literal=KAFKA_BOOTSTRAP_SERVERS="<MSK_BOOTSTRAP_BROKERS>" \
+     --from-literal=KAFKA_TOPIC_TRANSACTIONS="transactions" \
+     --from-literal=KAFKA_PRODUCER_ACKS="all" \
+     --from-literal=KAFKA_PRODUCER_ENABLE_IDEMPOTENCE="true" \
+     --from-literal=KAFKA_TOPIC_PARTITIONS="3" \
+     --from-literal=KAFKA_TOPIC_REPLICATION_FACTOR="3" \
+     --from-literal=KAFKA_TOPIC_MIN_INSYNC_REPLICAS="2"
+   ```
+
+2. Apply workloads (`fraud-deploy.yaml` — replace `<ACCOUNT_ID>` and `<REGION>`):
+   ```yaml
+   apiVersion: apps/v1
+   kind: Deployment
+   metadata:
+     name: fraud-api
+     namespace: fraud
+   spec:
+     replicas: 2
+     selector:
+       matchLabels:
+         app: fraud-api
+     template:
+       metadata:
+         labels:
+           app: fraud-api
+       spec:
+         containers:
+           - name: api
+             image: <ACCOUNT_ID>.dkr.ecr.<REGION>.amazonaws.com/fraud-api:latest
+             ports:
+               - containerPort: 8000
+             envFrom:
+               - configMapRef: { name: fraud-config }
+               - secretRef: { name: fraud-secrets }
+             readinessProbe:
+               httpGet: { path: /readyz, port: 8000 }
+               initialDelaySeconds: 10
+               periodSeconds: 10
+             livenessProbe:
+               httpGet: { path: /livez, port: 8000 }
+               initialDelaySeconds: 15
+               periodSeconds: 20
+             resources:
+               requests: { cpu: "250m", memory: "512Mi" }
+               limits: { cpu: "1000m", memory: "1Gi" }
+   ---
+   apiVersion: v1
+   kind: Service
+   metadata:
+     name: fraud-api-svc
+     namespace: fraud
+     annotations:
+       service.beta.kubernetes.io/aws-load-balancer-type: "external"
+       service.beta.kubernetes.io/aws-load-balancer-nlb-target-type: "ip"
+       service.beta.kubernetes.io/aws-load-balancer-scheme: "internet-facing"
+   spec:
+     type: LoadBalancer
+     selector:
+       app: fraud-api
+     ports:
+       - port: 80
+         targetPort: 8000
+   ---
+   apiVersion: apps/v1
+   kind: Deployment
+   metadata:
+     name: fraud-consumer
+     namespace: fraud
+   spec:
+     replicas: 3   # Matches KAFKA_TOPIC_PARTITIONS=3 for parallel consumption
+     selector:
+       matchLabels:
+         app: fraud-consumer
+     template:
+       metadata:
+         labels:
+           app: fraud-consumer
+       spec:
+         containers:
+           - name: consumer
+             image: <ACCOUNT_ID>.dkr.ecr.<REGION>.amazonaws.com/fraud-consumer:latest
+             envFrom:
+               - configMapRef: { name: fraud-config }
+               - secretRef: { name: fraud-secrets }
+             resources:
+               requests: { cpu: "500m", memory: "1Gi" }
+               limits: { cpu: "1000m", memory: "2Gi" }
+   ---
+   apiVersion: apps/v1
+   kind: Deployment
+   metadata:
+     name: fraud-producer
+     namespace: fraud
+   spec:
+     replicas: 1
+     selector:
+       matchLabels:
+         app: fraud-producer
+     template:
+       metadata:
+         labels:
+           app: fraud-producer
+       spec:
+         containers:
+           - name: producer
+             image: <ACCOUNT_ID>.dkr.ecr.<REGION>.amazonaws.com/fraud-producer:latest
+             args: ["--tps", "25"]
+             envFrom:
+               - configMapRef: { name: fraud-config }
+               - secretRef: { name: fraud-secrets }
+             resources:
+               requests: { cpu: "200m", memory: "256Mi" }
+               limits: { cpu: "500m", memory: "512Mi" }
+   ```
+   *(For production HTTPS/WSS + WAF, install the **AWS Load Balancer Controller** and expose `fraud-api-svc` via an **ALB `Ingress`** with an **ACM TLS certificate** and increased `idle_timeout.timeout_seconds=3600` for WebSockets.)*
+
+3. Apply and verify:
+   ```bash
+   kubectl apply -f fraud-deploy.yaml
+   kubectl -n fraud get pods,svc
+   kubectl -n fraud logs -f deployment/fraud-consumer --tail=30
+
+   # Fetch public endpoint URL
+   export API_URL=$(kubectl -n fraud get svc fraud-api-svc -o jsonpath='{.status.loadBalancer.ingress[0].hostname}')
+   echo "Dashboard: http://${API_URL}/dashboard/"
+   echo "Health:    http://${API_URL}/healthz"
+   echo "Docs:      http://${API_URL}/docs"
+   ```
+
+##### Option 2: Full Cleanup Checklist (Avoid Hidden Billing!)
+Delete resources in this **exact order** once testing is complete:
+```bash
+# 1. Remove Kubernetes workloads & Load Balancer FIRST (so AWS deletes the ELB/NLB cleanly)
+kubectl delete namespace fraud
+
+# 2. Delete MSK cluster (AWS Console or CLI — takes ~10–15 min)
+aws kafka delete-cluster --cluster-arn "<MSK_CLUSTER_ARN>" --region "$AWS_REGION"
+
+# 3. Delete ElastiCache Redis replication group
+aws elasticache delete-replication-group --replication-group-id "<REDIS_GROUP_ID>" --region "$AWS_REGION"
+
+# 4. Delete RDS instance (skip final snapshot for test cleanup)
+aws rds delete-db-instance --db-instance-identifier "<RDS_ID>" --skip-final-snapshot --region "$AWS_REGION"
+
+# 5. Delete EKS cluster (also removes worker nodes, NAT Gateway, and EKS-created VPC)
+eksctl delete cluster --name "$CLUSTER_NAME" --region "$AWS_REGION"
+
+# 6. Delete ECR repositories & unused images
+for svc in fraud-api fraud-consumer fraud-producer; do
+  aws ecr delete-repository --repository-name "$svc" --force --region "$AWS_REGION"
+done
+```
+Finally, double-check **AWS Console → EC2 → Load Balancers / NAT Gateways / Elastic IPs / Volumes** to confirm **zero** orphaned resources remain.
+
+---
+
+#### AWS Troubleshooting Quick Reference
+
+| Issue | Likely Cause | Fix |
+| :--- | :--- | :--- |
+| `COPY artifacts/fraud_model.joblib: not found` | `artifacts/*` is gitignored when building locally | Run `uv run fraud-train` before `docker build` / `up --build` |
+| Container killed (`Exit Code 137` / OOM) | Running on `t3.large` (8 GB) without swap | Add the 4 GB swap file (Step 1.3) or upgrade to `t3.xlarge` |
+| Cannot open `http://<IP>/dashboard/` | Port `80` blocked or wrong IP | Allow TCP `80` from `0.0.0.0/0` in EC2 Security Group; verify `docker compose ps` |
+| MSK / RDS / Redis connection timeout in EKS | Missing Security Group inbound rule | Allow TCP `9092` (MSK), `5432` (RDS), `6379` (Redis) **from `$NODE_SG`** |
+| MSK SSL/TLS handshake failure | Plaintext client vs TLS broker | Use unauthenticated plaintext inside private VPC for lab tests, or add `security.protocol` / SASL config for hardened prod |
+| WebSocket disconnects every 60s behind ALB | Default ALB idle timeout is 60s | Set ALB `idle_timeout.timeout_seconds=3600` (and keep client reconnect backoff active) |
+| Unexpected bill after testing Option 2 | Left EKS/MSK/ALB/NAT running | Follow the full cleanup checklist above and verify AWS Billing Dashboard after 24h |
 
 ---
 
