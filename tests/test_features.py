@@ -77,15 +77,3 @@ class TestFeatures:
         vec = extract_features(sample_transaction_dict, zero_velocity)
         assert np.isfinite(vec[7])
         assert vec[7] == 1.0
-
-    def test_azure_score_script_feature_columns_match_canonical(self) -> None:
-        """Verify artifacts/score.py fallback FEATURE_COLUMNS matches canonical FEATURE_NAMES."""
-        import importlib.util
-        from pathlib import Path
-
-        score_path = Path(__file__).resolve().parent.parent / "artifacts" / "score.py"
-        spec = importlib.util.spec_from_file_location("azure_score", score_path)
-        assert spec is not None and spec.loader is not None
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
-        assert module.FEATURE_COLUMNS == FEATURE_NAMES

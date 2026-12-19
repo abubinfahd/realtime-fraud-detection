@@ -2,7 +2,7 @@
 Structured JSON logging module for enterprise observability.
 
 Outputs JSON formatted log events with standard fields and contextual metadata
-(tx_id, user_id, latency_ms) compatible with Docker, Datadog, and Azure Log Analytics.
+(tx_id, user_id, latency_ms) compatible with Docker, Datadog, and AWS CloudWatch Logs.
 """
 
 import json

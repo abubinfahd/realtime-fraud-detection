@@ -289,7 +289,7 @@ def main() -> None:
         "--data-path",
         type=str,
         default=None,
-        help="Path to custom CSV dataset (e.g. from Azure ML Data Asset or local path)",
+        help="Path to custom CSV dataset (e.g. from Amazon S3 or local path)",
     )
     parser.add_argument(
         "--output-model-path",

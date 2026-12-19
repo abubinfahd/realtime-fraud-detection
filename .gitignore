@@ -100,6 +100,3 @@ docs/Azure_VM_Deployment_Guide.md
 
 AZURE_DEPLOYMENT_GUIDE.md
 docs/azure-deployment-personal-runbook.md
-
-!artifacts/score.py
-!artifacts/conda.yaml

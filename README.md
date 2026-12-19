@@ -32,7 +32,7 @@ A production-grade, distributed, event-driven streaming system for **real-time f
   - [4.5 Stage 7: PostgreSQL Micro-Batching Persistence Buffer](#45-stage-7-postgresql-micro-batching-persistence-buffer)
   - [4.6 Stage 8: Real-Time Threat Alert Listener](#46-stage-8-real-time-threat-alert-listener)
   - [4.7 Stage 9: FastAPI WebSocket Gateway & REST Hub](#47-stage-9-fastapi-websocket-gateway--rest-hub)
-  - [4.12 AWS Cloud Deployment Guide (Option 1 & Option 2)](#412-aws-cloud-deployment-guide-option-1--option-2)
+  - [4.11 AWS Cloud Deployment Guide (Option 1 & Option 2)](#411-aws-cloud-deployment-guide-option-1--option-2)
     - [Option Comparison (EC2 vs Enterprise Managed AWS)](#option-comparison)
     - [Step 0: Billing Guardrail & Prerequisites](#step-0-billing-guardrail--prerequisites-both-options)
     - [Option 1: Single EC2 VM + Docker Compose ($100 Free Tier Recommended)](#option-1-single-ec2-vm--docker-compose-recommended-for-100-free-tier)
@@ -358,25 +358,7 @@ docker build -f Dockerfile.consumer -t fraud-consumer:latest .
 docker build -f Dockerfile.api -t fraud-api:latest .
 ```
 
-### 4.11 Stage 13: Microsoft Azure Cloud Deployment ($200 Budget Optimized)
-Launch the complete 6-service production stack (`docker-compose.prod.yml`), verify cloud infrastructure configurations, or manage Azure VM lifecycle:
-```bash
-# 1. Verify Stage 13 production Docker Compose & Azure IaC scripts:
-uv run pytest tests/test_azure_deployment.py -v
-
-# 2. Launch the full 6-service production stack (Kafka, Postgres, Redis, Producer, Consumer, API):
-docker compose -f docker-compose.prod.yml up -d
-
-# 3. (Optional Azure CLI) Configure $150 budget guardrail & provision Azure VM:
-bash infra/azure/budget_alert.sh
-bash infra/azure/deploy_azure.sh --deploy
-
-# 4. Hibernate (stop compute billing) or Teardown Azure resources:
-bash infra/azure/deploy_azure.sh --hibernate
-bash infra/azure/deploy_azure.sh --teardown
-```
-
-### 4.12 AWS Cloud Deployment Guide (Option 1 & Option 2)
+### 4.11 AWS Cloud Deployment Guide (Option 1 & Option 2)
 
 This repository can be deployed on AWS using either a **cost-optimized single EC2 VM** (best for a **$100 AWS Free Tier / credit** budget and short demos) or a **full enterprise managed architecture** (`VPC` + `EKS` + `MSK` + `RDS` + `ElastiCache` + `ALB` + `ECR` + `Secrets Manager`).
 
@@ -964,8 +946,7 @@ real-time-fraud-detection/
 │   ├── stage-09-fastapi-websocket.md # Stage 9: FastAPI ASGI WebSocket streaming hub
 │   ├── stage-10-dashboard-and-stress-testing.md # Stage 10: Real-time operational dashboard
 │   ├── stage-11-mlops-pipeline.md   # Stage 11: Drift detection & model retraining
-│   ├── stage-12-cicd-pipeline.md    # Stage 12: GitHub Actions CI/CD & container packaging
-│   └── stage-13-azure-cloud-deployment.md # Stage 13: Azure Cloud deployment architecture
+│   └── stage-12-cicd-pipeline.md    # Stage 12: GitHub Actions CI/CD & container packaging
 │
 ├── scripts/                         # Executable utility and standalone runner scripts
 │   ├── run_producer.py              # Synthetic transaction producer launcher
@@ -1113,4 +1094,4 @@ The system is constructed as a 13-stage production engineering blueprint organiz
 | :---: | :--- | :--- | :---: | :---: |
 | **11** | **MLOps & Drift Monitoring** | Feature drift detection (PSI / KS-test), experiment tracking, model registry & auto-retraining | [`stage-11`](docs/stage-11-mlops-pipeline.md) | `✅ Complete` |
 | **12** | **CI/CD Automation** | GitHub Actions multi-matrix validation, Ruff linting, test suite coverage & Docker packaging | [`stage-12`](docs/stage-12-cicd-pipeline.md) | `✅ Complete` |
-| **13** | **Cloud Production Deployment** | Microsoft Azure VM / Container Apps deployment ($200 budget optimized) | [`stage-13`](docs/stage-13-azure-cloud-deployment.md) | `✅ Complete` |
+| **13** | **Cloud Production Deployment** | AWS EC2 Docker Compose & Enterprise Managed AWS (EKS + MSK + RDS + ElastiCache) | [`Section 4.11`](#411-aws-cloud-deployment-guide-option-1--option-2) | `✅ Complete` |
