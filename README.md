@@ -411,7 +411,7 @@ In **AWS Console → EC2 → Launch instance**:
 - **AMI:** `Ubuntu Server 24.04 LTS (HVM), SSD Volume Type` (`64-bit x86`)
 - **Instance type:**
   - **Recommended (short test, zero tweaking):** `t3.xlarge` (4 vCPU, **16 GB RAM**)
-  - **Budget alternative (longer uptime):** `t3.large` (2 vCPU, **8 GB RAM**) + **4 GB swap file** (Step 1.3)
+  - **Budget / Free-tier alternative:** `t3.large` or `m7i-flex.large` (2 vCPU, **8 GB RAM**) + **4 GB swap file** (Step 1.3)
 - **Key pair:** Create a new RSA `.pem` key pair (e.g., `fraud-demo-key.pem`) and store it safely.
 - **Storage:** **`30 GiB` `gp3`** root volume *(do not leave at default `8 GiB` — Docker images and Kafka/Postgres volumes need extra space)*.
 - **Security Group (Firewall Rules):**
@@ -433,6 +433,14 @@ ssh -i ~/Downloads/fraud-demo-key.pem ubuntu@<EC2_PUBLIC_IP>
 # On Windows PowerShell:
 ssh -i "$HOME\Downloads\fraud-demo-key.pem" ubuntu@<EC2_PUBLIC_IP>
 ```
+> [!TIP]
+> - **Browser `EC2 Instance Connect`:** If connecting from the AWS Console fails with `Error establishing SSH connection`, either use PowerShell SSH above or temporarily allow SSH (`22`) from `0.0.0.0/0` in your Security Group.
+> - **Windows `.pem` `bad permissions` / `Permission denied`:** Copy the key to `$HOME\.ssh\` and restrict permissions:
+>   ```powershell
+>   Copy-Item "$HOME\Downloads\fraud-demo-key.pem" "$HOME\.ssh\fraud-demo-key.pem" -Force
+>   icacls "$HOME\.ssh\fraud-demo-key.pem" /inheritance:r
+>   icacls "$HOME\.ssh\fraud-demo-key.pem" /grant:r "${env:USERDOMAIN}\${env:USERNAME}:R"
+>   ```
 
 ##### 1.3 Install Docker Engine, Compose Plugin & Optional Swap
 ```bash
@@ -502,13 +510,20 @@ docker compose -f docker-compose.prod.yml up -d
 > `artifacts/*` is gitignored, so `artifacts/fraud_model.joblib` is **not** in Git. Both `Dockerfile.api` and `Dockerfile.consumer` copy this file at build time—train it once before building locally!
 
 ```bash
-# 1. Install uv & generate artifacts/fraud_model.joblib
+# 1. Install OpenMP runtime (required by LightGBM on Ubuntu)
+sudo apt-get install -y libgomp1
+
+# 2. Install uv & generate artifacts/fraud_model.joblib
 curl -LsSf https://astral.sh/uv/install.sh | sh
 source "$HOME/.local/bin/env"
 uv sync
 uv run fraud-train
 
-# 2. Build all 3 application images & start the full 6-service stack
+# Optional: train using a custom CSV uploaded via scp (e.g. ~/data.csv):
+#   (from local PowerShell) scp -i "$HOME\.ssh\fraud-demo-key.pem" "path\to\transactions.csv" ubuntu@<EC2_PUBLIC_IP>:~/data.csv
+#   uv run fraud-train --data-path ~/data.csv
+
+# 3. Build all 3 application images & start the full 6-service stack
 docker compose -f docker-compose.prod.yml up -d --build
 ```
 
